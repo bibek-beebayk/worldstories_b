@@ -1,4 +1,5 @@
 import mimetypes
+import hashlib
 import os
 import random
 import re
@@ -2005,8 +2006,22 @@ class StoryViewSet(ReadOnlyModelViewSet):
         story = self.get_object()
         if not story.epub_file:
             return Response({"detail": "EPUB file not available."}, status=status.HTTP_404_NOT_FOUND)
+        # The book rarely changes, so let the browser keep it: reopening an
+        # EPUB (or returning to it from the home page) should not download the
+        # whole file again. The ETag follows the stored file's name, so
+        # uploading a replacement invalidates it.
+        etag = '"%s"' % hashlib.md5(story.epub_file.name.encode()).hexdigest()
+        cache_control = "private, max-age=3600, must-revalidate"
+        if request.headers.get("If-None-Match") == etag:
+            not_modified = HttpResponse(status=304)
+            not_modified["ETag"] = etag
+            not_modified["Cache-Control"] = cache_control
+            return not_modified
         file_obj = story.epub_file.open("rb")
-        return FileResponse(file_obj, content_type="application/epub+zip")
+        response = FileResponse(file_obj, content_type="application/epub+zip")
+        response["ETag"] = etag
+        response["Cache-Control"] = cache_control
+        return response
 
     @action(detail=True, methods=["get"], url_path=r"audios/(?P<audio_slug>[^/.]+)/stream")
     def audio_stream(self, request, slug=None, audio_slug=None):
