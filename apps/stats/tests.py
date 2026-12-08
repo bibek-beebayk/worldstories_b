@@ -2270,6 +2270,44 @@ class EngagementMetricsApiTests(APITestCase):
         self.assertEqual((d7["eligible"], d7["returned"]), (1, 1))
         self.assertEqual(d7["rate"], 1.0)
 
+    def test_retention_includes_anonymous_visitors_and_excludes_pre_window_history(self):
+        # Anonymous visitor first seen 3 days ago, returns 1 day ago -> counts for D1.
+        first = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="anon-ret-1"
+        )
+        AnalyticsEvent.objects.filter(pk=first.pk).update(created_at=timezone.now() - timedelta(days=3))
+        back = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="anon-ret-1"
+        )
+        AnalyticsEvent.objects.filter(pk=back.pk).update(created_at=timezone.now() - timedelta(days=1))
+
+        # Visitor first seen 45 days ago (before the 30d window) -> excluded from 30d cohort.
+        ancient = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="anon-old"
+        )
+        AnalyticsEvent.objects.filter(pk=ancient.pk).update(created_at=timezone.now() - timedelta(days=45))
+        recent = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="anon-old"
+        )
+        AnalyticsEvent.objects.filter(pk=recent.pk).update(created_at=timezone.now() - timedelta(days=5))
+        recent_back = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="anon-old"
+        )
+        AnalyticsEvent.objects.filter(pk=recent_back.pk).update(created_at=timezone.now() - timedelta(days=2))
+
+        # Suspected bot is excluded.
+        bot_a = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="bot-ret", is_suspected_bot=True
+        )
+        AnalyticsEvent.objects.filter(pk=bot_a.pk).update(created_at=timezone.now() - timedelta(days=4))
+        bot_b = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT, user=None, visitor_id="bot-ret", is_suspected_bot=True
+        )
+        AnalyticsEvent.objects.filter(pk=bot_b.pk).update(created_at=timezone.now() - timedelta(days=1))
+
+        d1 = self._metrics()["retention"]["d1"]
+        self.assertEqual((d1["eligible"], d1["returned"], d1["rate"]), (1, 1, 1.0))
+
     def test_discovery_counters_are_reported(self):
         self._event(AnalyticsEvent.EVENT_SURPRISE_ME_CLICKED, story=None)
         self._event(AnalyticsEvent.EVENT_MOOD_SELECTED, story=None)

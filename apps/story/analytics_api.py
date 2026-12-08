@@ -1125,32 +1125,60 @@ def _rate(numerator, denominator):
     return round(numerator / denominator, 4)
 
 
-def _retention(events, cutoff, day_offset):
-    """Share of readers who came back on or after day N.
+RETENTION_EVENT_TYPES = (
+    AnalyticsEvent.EVENT_VISIT,
+    AnalyticsEvent.EVENT_READING_SESSION,
+    AnalyticsEvent.EVENT_LISTENING_SESSION,
+    AnalyticsEvent.EVENT_WATCHING_SESSION,
+    AnalyticsEvent.EVENT_STORY_STARTED,
+    AnalyticsEvent.EVENT_STORY_RESUMED,
+    AnalyticsEvent.EVENT_STORY_PROGRESSED,
+    AnalyticsEvent.EVENT_STORY_COMPLETED,
+    AnalyticsEvent.EVENT_COMPLETION,
+)
 
-    Measured over readers whose **first** activity in the window is at least
-    `day_offset` days old — anyone newer has not had the chance yet, and
-    counting them would drag every retention figure toward zero as traffic
-    grows. That is the trap in a naive "returned / signed up" query.
+
+def _retention(events, cutoff, day_offset):
+    """Share of new visitors/readers who came back on or after day N.
+
+    Keyed on `_content_identity(user_id, visitor_id)` so anonymous visitors
+    count alongside signed-in accounts. Measured only over identities whose
+    first-ever meaningful activity falls inside this window (identities seen
+    before `cutoff` are not new cohort members) and is at least `day_offset`
+    days old so newer arrivals don't drag retention toward zero.
     """
     now = timezone.now()
+    meaningful = audience_events(events).filter(event_type__in=RETENTION_EVENT_TYPES)
+    seen_before = set()
+    if cutoff is not None:
+        earlier = audience_events(
+            AnalyticsEvent.objects.filter(
+                event_type__in=RETENTION_EVENT_TYPES,
+                created_at__lt=cutoff,
+            )
+        ).values_list("user_id", "visitor_id").distinct()
+        seen_before = {_content_identity(user_id, visitor_id) for user_id, visitor_id in earlier}
+
     first_seen = {}
     last_seen = {}
-    for user_id, created_at in events.filter(user_id__isnull=False).values_list(
-        "user_id", "created_at"
+    for user_id, visitor_id, created_at in meaningful.values_list(
+        "user_id", "visitor_id", "created_at"
     ):
-        if user_id not in first_seen or created_at < first_seen[user_id]:
-            first_seen[user_id] = created_at
-        if user_id not in last_seen or created_at > last_seen[user_id]:
-            last_seen[user_id] = created_at
+        identity = _content_identity(user_id, visitor_id)
+        if identity in seen_before:
+            continue
+        if identity not in first_seen or created_at < first_seen[identity]:
+            first_seen[identity] = created_at
+        if identity not in last_seen or created_at > last_seen[identity]:
+            last_seen[identity] = created_at
 
     eligible = 0
     returned = 0
-    for user_id, first in first_seen.items():
+    for identity, first in first_seen.items():
         if (now - first).days < day_offset:
             continue
         eligible += 1
-        if (last_seen[user_id] - first).days >= day_offset:
+        if (last_seen[identity] - first).days >= day_offset:
             returned += 1
     return {"eligible": eligible, "returned": returned, "rate": _rate(returned, eligible)}
 
