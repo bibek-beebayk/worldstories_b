@@ -1,6 +1,14 @@
 from django.contrib import admin
 
-from .models import AnalyticsEvent
+from .models import AnalyticsEvent, ExcludedVisitor
+
+
+@admin.register(ExcludedVisitor)
+class ExcludedVisitorAdmin(admin.ModelAdmin):
+    list_display = ("visitor_id", "user", "created_at")
+    search_fields = ("visitor_id", "user__email", "user__username")
+    readonly_fields = ("created_at",)
+    list_select_related = ("user",)
 
 
 @admin.register(AnalyticsEvent)

@@ -11,10 +11,11 @@ from rest_framework.throttling import SimpleRateThrottle
 
 from apps.stats.achievements import evaluate as evaluate_achievements, serialize_earned
 from apps.stats.completion import record_completion_if_finished
-from apps.story.api import is_untracked_request
+from apps.story.api import is_analytics_excluded_user, is_untracked_request
 from apps.story.models import Audiobook, Blog, Story, Video, published_story_q
 from apps.stats.models import (
     AnalyticsEvent,
+    ExcludedVisitor,
     ReadingProgress,
     ChapterReadingProgress,
     AudioReadingProgress,
@@ -85,6 +86,19 @@ class AnalyticsEventCreateAPIView(APIView):
         # fire-and-forget beacon with nothing useful to do about a rejection,
         # and a 4xx here would just show up as console noise for admins
         # browsing their own site.
+        # Record the browser's visitor_id whenever a staff/superuser is
+        # authenticated so their earlier and later logged-out browsing from
+        # this browser is excluded from audience reports.
+        if is_analytics_excluded_user(request):
+            raw_visitor_id = request.data.get("visitor_id") if isinstance(request.data, dict) else None
+            visitor_id = raw_visitor_id.strip() if isinstance(raw_visitor_id, str) else ""
+            if visitor_id and len(visitor_id) <= 64 and visitor_id != AnalyticsEvent.SERVER_VISITOR_ID:
+                ExcludedVisitor.objects.get_or_create(
+                    visitor_id=visitor_id,
+                    defaults={"user": request.user},
+                )
+            return Response(status=status.HTTP_202_ACCEPTED)
+
         if is_untracked_request(request):
             return Response(status=status.HTTP_202_ACCEPTED)
 

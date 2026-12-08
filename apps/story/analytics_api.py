@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 
 from apps.stats.models import (
     AnalyticsEvent,
+    ExcludedVisitor,
     StoryCompletion,
     AudioReadingProgress,
     VideoWatchProgress,
@@ -70,10 +71,10 @@ def audience_only(queryset):
 
 def audience_events(queryset):
     """audience_only() for AnalyticsEvent querysets, which additionally drops
-    rows flagged by the flag_suspected_bots command. Kept separate because
-    audience_only() is also applied to models with a user FK that have no
-    is_suspected_bot column."""
-    return audience_only(queryset).filter(is_suspected_bot=False)
+    rows flagged by the flag_suspected_bots command and anonymous rows from
+    browsers recorded in ExcludedVisitor (operator logged-out browsing)."""
+    excluded_visitors = ExcludedVisitor.objects.values("visitor_id")
+    return audience_only(queryset).filter(is_suspected_bot=False).exclude(visitor_id__in=excluded_visitors)
 
 
 ALLOWED_RANGE_DAYS = (1, 7, 30, 90, 365)

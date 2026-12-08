@@ -669,3 +669,29 @@ class BotFlagRun(models.Model):
 
     def __str__(self):
         return f"{'applied' if self.applied else 'dry run'} {self.ran_at:%Y-%m-%d %H:%M}: {self.flagged_events} events"
+
+
+class ExcludedVisitor(models.Model):
+    """Browser visitor_ids belonging to staff/superuser operators.
+
+    Recorded automatically whenever a staff or superuser account hits the
+    analytics ingest endpoint with a visitor_id, so earlier and later
+    logged-out browsing from that same browser is excluded from audience
+    metrics. Entries can be removed from Django admin to undo exclusion.
+    """
+
+    visitor_id = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="excluded_visitors",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.visitor_id} ({self.user or 'unknown'})"

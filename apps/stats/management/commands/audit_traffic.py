@@ -59,6 +59,8 @@ class Command(BaseCommand):
 
         days = defaultdict(lambda: {"events": Counter(), "ua": Counter(), "country": Counter(), "ip": Counter(), "direct": 0, "visits": 0, "flagged": 0, "paths": Counter()})
         per_visitor = defaultdict(lambda: defaultdict(lambda: {"visits": 0, "other": 0}))
+        by_country = defaultdict(lambda: {"visits": 0, "direct": 0, "ua": Counter(), "visitors": defaultdict(lambda: {"visits": 0, "other": 0})})
+        visitor_country = {}
         for event_type, visitor_id, created_at, ua, country, ip_hash, flagged, metadata in rows.values_list(
             "event_type", "visitor_id", "created_at", "ua_family", "country_code", "ip_hash", "is_suspected_bot", "metadata"
         ):
@@ -66,20 +68,31 @@ class Command(BaseCommand):
             entry = days[day]
             entry["events"][event_type] += 1
             slot = per_visitor[day][visitor_id]
+            country_key = country or "(none)"
             if event_type == AnalyticsEvent.EVENT_VISIT:
                 slot["visits"] += 1
                 entry["visits"] += 1
                 metadata = metadata or {}
-                if (metadata.get("referral_source") or "direct").strip().lower() == "direct":
+                is_direct = (metadata.get("referral_source") or "direct").strip().lower() == "direct"
+                if is_direct:
                     entry["direct"] += 1
                 if metadata.get("path"):
                     entry["paths"][metadata["path"]] += 1
                 entry["ua"][ua or "(none)"] += 1
-                entry["country"][country or "(none)"] += 1
+                entry["country"][country_key] += 1
                 if ip_hash:
                     entry["ip"][ip_hash[:8]] += 1
+                visitor_country.setdefault(visitor_id, country_key)
+                c_entry = by_country[country_key]
+                c_entry["visits"] += 1
+                if is_direct:
+                    c_entry["direct"] += 1
+                c_entry["ua"][ua or "(none)"] += 1
+                c_entry["visitors"][visitor_id]["visits"] += 1
             else:
                 slot["other"] += 1
+                c_key = country or visitor_country.get(visitor_id) or "(none)"
+                by_country[c_key]["visitors"][visitor_id]["other"] += 1
             if flagged:
                 entry["flagged"] += 1
 
@@ -113,3 +126,22 @@ class Command(BaseCommand):
         for day in spikes:
             paths = days[day]["paths"].most_common(5)
             self.stdout.write(f"\nSpike {day}: top landing paths: " + ", ".join(f"{path} ({count})" for path, count in paths))
+
+        country_rows = [
+            (code, info) for code, info in by_country.items() if info["visits"] > 0
+        ]
+        if country_rows:
+            self.stdout.write("\nBy country:")
+            c_header = f"{'country':8} {'visitors':>8} {'1-page%':>7} {'direct%':>7}  {'top browser':22}"
+            self.stdout.write(c_header)
+            self.stdout.write("-" * len(c_header))
+            for code, info in sorted(country_rows, key=lambda item: (-len(item[1]["visitors"]), item[0])):
+                c_visitors = info["visitors"]
+                total_v = len(c_visitors)
+                single_v = sum(1 for slot in c_visitors.values() if slot["visits"] == 1 and slot["other"] == 0)
+                ua_name, ua_share = _top(info["ua"], info["visits"])
+                self.stdout.write(
+                    f"{code[:8]:8} {total_v:>8} {(single_v / total_v if total_v else 0):>7.0%} "
+                    f"{(info['direct'] / info['visits'] if info['visits'] else 0):>7.0%}  "
+                    f"{ua_name[:16] + f' {ua_share:.0%}':22}"
+                )

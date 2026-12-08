@@ -9,8 +9,10 @@ are deliberately never stored.
 import hashlib
 import hmac
 import re
+from datetime import datetime, timezone as dt_timezone
 
 from django.conf import settings
+from django.utils import timezone
 
 # Cloudflare uses XX for "no country data" and T1 for Tor exits; neither is a
 # country, so both are treated as unknown.
@@ -98,3 +100,20 @@ def request_provenance(request):
         "ip_hash": hash_ip(get_client_ip(request)),
         "ua_family": ua_family(request.META.get("HTTP_USER_AGENT", "")),
     }
+
+
+def get_analytics_v2_from():
+    """Parse settings.ANALYTICS_V2_FROM (ISO datetime) into an aware UTC datetime, or None."""
+    raw = getattr(settings, "ANALYTICS_V2_FROM", "") or ""
+    if isinstance(raw, datetime):
+        return raw if timezone.is_aware(raw) else timezone.make_aware(raw, dt_timezone.utc)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed, dt_timezone.utc)

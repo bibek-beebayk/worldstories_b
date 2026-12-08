@@ -13,6 +13,10 @@ SECRET_KEY = os.environ["SECRET_KEY"]
 # SECRET_KEY when unset. Rotating it changes every ip_hash (dedupe across the
 # rotation is lost), so set it once.
 ANALYTICS_IP_HASH_KEY = os.environ.get("ANALYTICS_IP_HASH_KEY", "")
+# ISO-8601 datetime when Analytics v2 (gated starts, idle-aware sessions,
+# video milestones) went live. Gates the no_interaction bot rule and flags
+# reporting windows that span the cut-over.
+ANALYTICS_V2_FROM = os.environ.get("ANALYTICS_V2_FROM", "")
 
 
 # Application definition

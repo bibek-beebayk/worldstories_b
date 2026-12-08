@@ -8,6 +8,7 @@ from django.db.models.functions import TruncDate
 from django.utils import timezone
 
 from apps.stats.models import AnalyticsEvent, BotFlagRun
+from apps.stats.request_meta import get_analytics_v2_from
 
 # The ingest UA gate only catches bots that announce themselves. This finds
 # the ones that don't. Two rules, each deliberately conservative:
@@ -35,7 +36,47 @@ from apps.stats.models import AnalyticsEvent, BotFlagRun
 # Every run is logged to BotFlagRun, which the Audience tab reads to warn when
 # it hasn't run for a day.
 
-ALL_RULES = ("ip_burst", "spike")
+ALL_RULES = ("ip_burst", "spike", "no_interaction")
+
+_SESSION_EVENT_TYPES = (
+    AnalyticsEvent.EVENT_READING_SESSION,
+    AnalyticsEvent.EVENT_LISTENING_SESSION,
+    AnalyticsEvent.EVENT_WATCHING_SESSION,
+)
+_LIFECYCLE_EVENT_TYPES = (
+    AnalyticsEvent.EVENT_STORY_STARTED,
+    AnalyticsEvent.EVENT_STORY_RESUMED,
+    AnalyticsEvent.EVENT_STORY_PROGRESSED,
+    AnalyticsEvent.EVENT_STORY_COMPLETED,
+    AnalyticsEvent.EVENT_COMPLETION,
+    AnalyticsEvent.EVENT_VIDEO_PROGRESSED,
+)
+
+
+def _no_interaction_visitors(cutoff, *, min_visits=3, min_sessions=2, min_session_seconds=2.0):
+    """Anonymous visitors in [cutoff, now] with >= min_visits page visits across
+    >= min_sessions distinct sessions, zero session events >= min_session_seconds,
+    and zero lifecycle events. Caller must ensure cutoff >= ANALYTICS_V2_FROM."""
+    rows = AnalyticsEvent.objects.filter(
+        created_at__gte=cutoff, user__isnull=True
+    ).values_list("visitor_id", "event_type", "session_id", "duration_seconds", "created_at")
+
+    stats = {}
+    for visitor_id, event_type, session_id, duration, created_at in rows:
+        slot = stats.setdefault(visitor_id, {"visits": 0, "sessions": set(), "interacted": False})
+        if event_type == AnalyticsEvent.EVENT_VISIT:
+            slot["visits"] += 1
+            slot["sessions"].add(session_id or timezone.localtime(created_at).date())
+        elif event_type in _LIFECYCLE_EVENT_TYPES:
+            slot["interacted"] = True
+        elif event_type in _SESSION_EVENT_TYPES and (duration or 0) >= min_session_seconds:
+            slot["interacted"] = True
+
+    return {
+        visitor_id
+        for visitor_id, slot in stats.items()
+        if not slot["interacted"] and slot["visits"] >= min_visits and len(slot["sessions"]) >= min_sessions
+    }
 
 
 def _candidate_groups(cutoff, min_visitors):
@@ -204,6 +245,30 @@ class Command(BaseCommand):
                     ip_hashes.add(ip_hash)
                 spikes.append((day, len(visitor_ids), detail))
 
+        no_interaction_count = 0
+        no_interaction_skipped = False
+        if "no_interaction" in rules:
+            v2_from = get_analytics_v2_from()
+            if v2_from is None:
+                no_interaction_skipped = True
+            else:
+                rule_cutoff = max(cutoff, v2_from)
+                ni_visitors = _no_interaction_visitors(rule_cutoff)
+                if ni_visitors:
+                    ni_rows = AnalyticsEvent.objects.filter(
+                        created_at__gte=rule_cutoff,
+                        user__isnull=True,
+                        visitor_id__in=ni_visitors,
+                        is_suspected_bot=False,
+                    )
+                    ids = [pk for pk in ni_rows.values_list("id", flat=True) if pk not in seen]
+                    seen.update(ids)
+                    visitors.update(ni_visitors)
+                    event_ids.extend(ids)
+                    no_interaction_count = len(ni_visitors)
+                    for ip_hash in ni_rows.exclude(ip_hash="").values_list("ip_hash", flat=True).distinct():
+                        ip_hashes.add(ip_hash)
+
         if apply and event_ids:
             for start in range(0, len(event_ids), 5000):
                 AnalyticsEvent.objects.filter(id__in=event_ids[start : start + 5000]).update(is_suspected_bot=True)
@@ -230,5 +295,9 @@ class Command(BaseCommand):
                 f"{detail['direct_share']:.0%} direct, top browser {detail['ua_family']:.0%}, "
                 f"top country {detail['country']:.0%}, top IP {detail['ip_hash']:.0%}."
             )
+        if no_interaction_skipped:
+            self.stdout.write("Skipped no_interaction rule: ANALYTICS_V2_FROM is not configured.")
+        elif no_interaction_count:
+            self.stdout.write(f"no_interaction: matched {no_interaction_count} anonymous visitors.")
         if not apply:
             self.stdout.write("Dry run only — re-run with --apply to write the flags.")

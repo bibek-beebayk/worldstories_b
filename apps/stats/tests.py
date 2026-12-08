@@ -5003,3 +5003,192 @@ class CityRegionCaptureTests(APITestCase):
 
     def test_overlong_names_are_capped(self):
         self.assertEqual(len(self._post(HTTP_CF_IPCITY="x" * 200).city), 64)
+
+
+class Phase6BotAndOperatorTests(APITestCase):
+    """CF-Connecting-IP preference, ExcludedVisitor operator filtering,
+    no_interaction bot rule, and per-country audit_traffic output."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient(HTTP_USER_AGENT=BROWSER_USER_AGENT)
+        self.staff = User.objects.create_user(
+            email="op-staff@example.com",
+            username="opstaff",
+            password="test-password",
+            is_staff=True,
+            is_active=True,
+        )
+        self.admin = User.objects.create_user(
+            email="op-admin@example.com",
+            username="opadmin",
+            password="test-password",
+            is_superuser=True,
+            is_staff=True,
+            is_active=True,
+        )
+
+    def test_cf_connecting_ip_beats_spoofed_x_forwarded_for(self):
+        from apps.stats.request_meta import hash_ip
+
+        event_id = str(uuid4())
+        response = self.client.post(
+            reverse("analytics-events"),
+            {
+                "event_id": event_id,
+                "event_type": AnalyticsEvent.EVENT_VISIT,
+                "visitor_id": "cf-visitor",
+                "metadata": {"path": "/"},
+            },
+            format="json",
+            HTTP_X_FORWARDED_FOR="1.2.3.4, 5.6.7.8",
+            HTTP_CF_CONNECTING_IP="198.51.100.42",
+        )
+        self.assertEqual(response.status_code, 201)
+        event = AnalyticsEvent.objects.get(event_id=event_id)
+        self.assertEqual(event.ip_hash, hash_ip("198.51.100.42"))
+        self.assertNotEqual(event.ip_hash, hash_ip("1.2.3.4"))
+
+    def test_staff_login_excludes_earlier_and_later_anonymous_events_from_audience(self):
+        from apps.stats.models import ExcludedVisitor
+        from apps.story.analytics_api import audience_events
+
+        # Earlier anonymous visit on the operator's browser.
+        before = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            user=None,
+            visitor_id="operator-browser-1",
+            metadata={"path": "/"},
+        )
+        # Real audience visitor.
+        real = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            user=None,
+            visitor_id="real-reader-1",
+            metadata={"path": "/"},
+        )
+
+        # Operator logs in and fires an authenticated analytics beacon carrying visitor_id.
+        self.client.force_authenticate(self.staff)
+        res = self.client.post(
+            reverse("analytics-events"),
+            {
+                "event_id": str(uuid4()),
+                "event_type": AnalyticsEvent.EVENT_VISIT,
+                "visitor_id": "operator-browser-1",
+                "metadata": {"path": "/library"},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 202)
+        self.assertTrue(ExcludedVisitor.objects.filter(visitor_id="operator-browser-1", user=self.staff).exists())
+
+        # Operator logs out and browses again anonymously.
+        after = AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            user=None,
+            visitor_id="operator-browser-1",
+            metadata={"path": "/story/test"},
+        )
+
+        remaining_ids = set(audience_events(AnalyticsEvent.objects.all()).values_list("id", flat=True))
+        self.assertIn(real.id, remaining_ids)
+        self.assertNotIn(before.id, remaining_ids)
+        self.assertNotIn(after.id, remaining_ids)
+
+    def test_no_interaction_rule_respects_v2_cutover_and_dry_run(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from django.test import override_settings
+
+        now = timezone.now()
+        v2_from = (now - timedelta(days=5)).isoformat()
+
+        # Bot-like visitor after cut-over: 3 visits across 2 sessions, no session >= 2s, no lifecycle.
+        for idx, sid in enumerate(("s1", "s1", "s2")):
+            ev = AnalyticsEvent.objects.create(
+                event_type=AnalyticsEvent.EVENT_VISIT,
+                visitor_id="silent-crawler",
+                session_id=sid,
+            )
+            AnalyticsEvent.objects.filter(pk=ev.pk).update(created_at=now - timedelta(days=2, hours=idx))
+
+        # Engaged visitor after cut-over: 3 visits across 2 sessions + a reading session >= 2s.
+        for sid in ("e1", "e1", "e2"):
+            AnalyticsEvent.objects.create(
+                event_type=AnalyticsEvent.EVENT_VISIT,
+                visitor_id="real-browser",
+                session_id=sid,
+            )
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_READING_SESSION,
+            visitor_id="real-browser",
+            session_id="e2",
+            duration_seconds=12,
+        )
+
+        # Pre-cutover silent visitor must NOT be flagged.
+        for sid in ("p1", "p1", "p2"):
+            ev = AnalyticsEvent.objects.create(
+                event_type=AnalyticsEvent.EVENT_VISIT,
+                visitor_id="pre-v2-visitor",
+                session_id=sid,
+            )
+            AnalyticsEvent.objects.filter(pk=ev.pk).update(created_at=now - timedelta(days=10))
+
+        # Without ANALYTICS_V2_FROM, rule is skipped.
+        out = StringIO()
+        with override_settings(ANALYTICS_V2_FROM=""):
+            call_command("flag_suspected_bots", "--rules", "no_interaction", stdout=out)
+        self.assertIn("Skipped no_interaction", out.getvalue())
+
+        # With ANALYTICS_V2_FROM, dry run does not mutate rows.
+        out = StringIO()
+        with override_settings(ANALYTICS_V2_FROM=v2_from):
+            call_command("flag_suspected_bots", "--rules", "no_interaction", stdout=out)
+        self.assertIn("Dry run only", out.getvalue())
+        self.assertFalse(AnalyticsEvent.objects.filter(is_suspected_bot=True).exists())
+
+        # With --apply, flags only silent-crawler.
+        out = StringIO()
+        with override_settings(ANALYTICS_V2_FROM=v2_from):
+            call_command("flag_suspected_bots", "--rules", "no_interaction", "--apply", stdout=out)
+        self.assertEqual(
+            set(AnalyticsEvent.objects.filter(is_suspected_bot=True).values_list("visitor_id", flat=True)),
+            {"silent-crawler"},
+        )
+
+    def test_audit_traffic_prints_per_country_breakdown(self):
+        from io import StringIO
+        from django.core.management import call_command
+
+        for idx in range(3):
+            AnalyticsEvent.objects.create(
+                event_type=AnalyticsEvent.EVENT_VISIT,
+                visitor_id=f"sg-{idx}",
+                country_code="SG",
+                ua_family="chrome_desktop",
+                metadata={"path": "/", "referral_source": "direct"},
+            )
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            visitor_id="us-1",
+            country_code="US",
+            ua_family="safari_mobile",
+            metadata={"path": "/", "referral_source": "google"},
+        )
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_READING_SESSION,
+            visitor_id="us-1",
+            country_code="US",
+            duration_seconds=30,
+        )
+
+        out = StringIO()
+        call_command("audit_traffic", "--days", "7", stdout=out)
+        output = out.getvalue()
+        self.assertIn("By country:", output)
+        self.assertIn("SG", output)
+        self.assertIn("100%", output)
+        self.assertIn("chrome_desktop", output)
+        self.assertIn("US", output)
