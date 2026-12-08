@@ -46,6 +46,10 @@ def available_countries():
 def explored_countries(user):
     """`{code: {"completed": n, "unlocked_at": datetime}}` for this reader.
 
+    Only published stories count, and each story once, so a country's completed
+    figure can never exceed the `stories_available` denominator (a draft or
+    unpublished story, or a repeat completion, used to give "3 of 2").
+
     A country is explored once the reader completes at least one full story
     from it (§5.2). Quick Read cannot unlock a country: summaries never create
     a `StoryCompletion` — see apps/stats/completion.py.
@@ -53,10 +57,13 @@ def explored_countries(user):
     from apps.stats.models import StoryCompletion
 
     rows = (
-        StoryCompletion.objects.filter(user=user)
+        StoryCompletion.objects.filter(user=user, story__in=Story.objects.published())
         .exclude(story__country="")
         .values("story__country")
-        .annotate(completed=Count("id"), unlocked_at=Min("completed_at"))
+        .annotate(
+            completed=Count("story", distinct=True),
+            unlocked_at=Min("completed_at"),
+        )
     )
     return {
         row["story__country"]: {
