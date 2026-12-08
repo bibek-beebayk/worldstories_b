@@ -1160,12 +1160,20 @@ def build_story_lifecycle_counts(cutoff, until=None):
     counts the engagement funnel's start and completion rates are built from.
     Shared with the admin Overview so both read them the same way."""
     events = audience_events(filter_since(AnalyticsEvent.objects.all(), cutoff, until=until))
+    completion_pairs = {
+        (_content_identity(user_id, visitor_id), story_id)
+        for user_id, visitor_id, story_id in events.filter(
+            Q(event_type=AnalyticsEvent.EVENT_STORY_COMPLETED)
+            | Q(event_type=AnalyticsEvent.EVENT_COMPLETION, metadata__content_type="story"),
+            story_id__isnull=False,
+        ).values_list("user_id", "visitor_id", "story_id")
+    }
     return {
         "detail_views": audience_only(
             filter_since(StoryView.objects.all(), cutoff, until=until)
         ).count(),
         "starts": events.filter(event_type=AnalyticsEvent.EVENT_STORY_STARTED).count(),
-        "completions": events.filter(event_type=AnalyticsEvent.EVENT_STORY_COMPLETED).count(),
+        "completions": len(completion_pairs),
     }
 
 

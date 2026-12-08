@@ -3460,23 +3460,80 @@ class AdminEngagementTabTests(APITestCase):
             self.assertEqual(kpi["min_sample"], 5)
             self.assertTrue(kpi["sample_label"])
 
-    # --- completion is a share of signed-in readers ----------------------------
+    # --- completion covers everyone (signed-in + guest completion/story) -------
 
-    def test_completion_rate_is_over_signed_in_starters_only(self):
+    def test_completion_rate_includes_guest_completions_and_dedupes_signed_in(self):
         story = self._story("Finishable")
-        for index in range(20):  # anonymous readers can't be seen finishing
-            self._start(story, visitor_id=f"anon-{index}")
+        Story.objects.filter(pk=story.pk).update(cached_chapter_reading_minutes=10)
+        for index in range(3):
+            self._start(story, visitor_id=f"anon-{index}", milestones=(0.5,))
+        # One guest finishes the story via client-emitted completion/story.
+        self._event(
+            AnalyticsEvent.EVENT_COMPLETION,
+            story=story,
+            visitor_id="anon-0",
+            value=1,
+            metadata={"content_type": "story", "item_slug": story.slug},
+        )
         finishers = [self._user() for _ in range(2)]
-        stayers = [self._user() for _ in range(3)]
-        for user in finishers + stayers:
-            self._start(story, user=user, milestones=(0.5,))
         for user in finishers:
+            self._start(story, user=user, milestones=(0.5,))
             self._finish(story, user)
+        # Signed-in finisher who also emits client completion/story must count once.
+        self._event(
+            AnalyticsEvent.EVENT_COMPLETION,
+            story=story,
+            user=finishers[0],
+            visitor_id=f"u{finishers[0].pk}",
+            value=1,
+            metadata={"content_type": "story", "item_slug": story.slug},
+        )
 
-        kpi = self._get(days=7)["kpis"]["completion_rate"]
+        data = self._get(days=7)
+        kpi = data["kpis"]["completion_rate"]
         self.assertEqual(kpi["sample_size"], 5)
-        self.assertEqual(kpi["value"], 0.4)
-        self.assertEqual(kpi["sample_label"], "signed-in starters")
+        self.assertEqual(kpi["value"], 0.6)
+        self.assertEqual(kpi["sample_label"], "starters")
+
+        read = {step["key"]: step for step in data["funnels"]["read"]}
+        self.assertEqual(read["completed"]["count"], 3)
+        self.assertEqual(read["completed"]["population"], "everyone")
+        self.assertFalse(read["completed"]["partial"])
+
+        # Depth curve 100% point includes guest completion and uses everyone.
+        depth_100 = next(p for p in data["depth_curve"]["short"]["points"] if p["pct"] == 100)
+        self.assertEqual((depth_100["reached"], depth_100["of"], depth_100["rate"], depth_100["population"]), (3, 5, 0.6, "everyone"))
+
+        # Drop-off and lifecycle counts include the guest completion and dedupe the signed-in one.
+        drop_off = data["drop_off_stories"][0]
+        self.assertEqual(drop_off["completion_rate"], 0.6)
+
+        from apps.story.analytics_api import build_story_lifecycle_counts
+        counts = build_story_lifecycle_counts(timezone.now() - timedelta(days=7))
+        self.assertEqual(counts["completions"], 3)
+
+    def test_guest_audio_completion_infers_listen_group_from_recent_lifecycle(self):
+        story = self._story("Audio Guest")
+        self._start(story, visitor_id="guest-audio", fmt="audio", milestones=(0.5,))
+        self._event(
+            AnalyticsEvent.EVENT_LISTENING_SESSION,
+            story=story,
+            visitor_id="guest-audio",
+            duration_seconds=90,
+            metadata={"format": "audio"},
+        )
+        self._event(
+            AnalyticsEvent.EVENT_COMPLETION,
+            story=story,
+            visitor_id="guest-audio",
+            value=1,
+            metadata={"content_type": "story", "item_slug": story.slug},
+        )
+
+        listen = {step["key"]: step for step in self._get(days=7)["funnels"]["listen"]}
+        self.assertEqual([listen[k]["count"] for k in ("opened", "listened", "half", "completed")], [1, 1, 1, 1])
+        self.assertEqual(listen["completed"]["population"], "everyone")
+        self.assertFalse(listen["completed"]["partial"])
 
     # --- funnels -----------------------------------------------------------------
 
@@ -3506,9 +3563,10 @@ class AdminEngagementTabTests(APITestCase):
             self.assertEqual(counts, sorted(counts, reverse=True), fmt)
         read = {step["key"]: step for step in funnels["read"]}
         self.assertEqual([read[key]["count"] for key in ("viewers", "started", "half", "completed")], [20, 14, 10, 3])
-        # Completion is signed-in only: 3 of the 4 signed-in readers who reached 50%.
-        self.assertEqual(read["completed"]["population"], "signed_in")
-        self.assertEqual((read["completed"]["base"], read["completed"]["rate"]), (4, 0.75))
+        # Completion covers everyone: 3 of the 10 readers who reached 50%.
+        self.assertEqual(read["completed"]["population"], "everyone")
+        self.assertFalse(read["completed"]["partial"])
+        self.assertEqual((read["completed"]["base"], read["completed"]["rate"]), (10, 0.3))
         self.assertEqual(read["started"]["rate"], round(14 / 20, 4))
         listen = {step["key"]: step for step in funnels["listen"]}
         self.assertEqual([listen[key]["count"] for key in ("opened", "listened", "half", "completed")], [6, 4, 2, 0])
@@ -3570,8 +3628,8 @@ class AdminEngagementTabTests(APITestCase):
         self.assertEqual((curve["short"]["starters"], curve["long"]["starters"], curve["medium"]["starters"]), (5, 3, 1))
         points = {point["pct"]: point for point in curve["short"]["points"]}
         self.assertEqual([points[pct]["rate"] for pct in (0, 25, 50, 75)], [1.0, 0.8, 0.6, 0.4])
-        # 100% is signed-in only: the one signed-in starter finished.
-        self.assertEqual((points[100]["rate"], points[100]["of"], points[100]["population"]), (1.0, 1, "signed_in"))
+        # 100% covers everyone: 1 of the 5 starters finished (and guest completion/story counts too).
+        self.assertEqual((points[100]["rate"], points[100]["of"], points[100]["population"]), (0.2, 5, "everyone"))
         self.assertEqual(curve["long"]["points"][1]["rate"], 1.0)
         self.assertEqual(curve["long"]["points"][2]["rate"], 0.0)
         # A story with no length estimate or chapters isn't in any bucket.

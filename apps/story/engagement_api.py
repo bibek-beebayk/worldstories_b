@@ -10,8 +10,10 @@ What is and isn't observable, because it shapes every number here:
 - story_started / story_resumed / story_progressed are emitted by the browser
   for everyone (apps in useStoryReadingEvents: chapter reader, EPUB, PDF and the
   audiobook player). Progress milestones are only 25 / 50 / 75%.
-- story_completed is raised by the server and only exists for signed-in users
-  (apps/stats/completion.py), so completion is a share of signed-in readers.
+- story_completed (raised by the server for signed-in users in
+  apps/stats/completion.py) and completion events with content_type="story"
+  (emitted by the browser for guests and local saves) are combined and deduped
+  per (person, story), so completion is observable for everyone.
 - The read-along and video pages emit sessions but no start/progress events.
   Video 50% / completion therefore comes from VideoWatchProgress (signed-in).
 """
@@ -126,7 +128,12 @@ def _scan_events(days, caps):
     """One pass over the lifecycle and session events in the window."""
     cutoff = get_cutoff(days)
     rows = audience_events(
-        filter_since(AnalyticsEvent.objects.filter(event_type__in=LIFECYCLE_TYPES + SESSION_TYPES), cutoff)
+        filter_since(
+            AnalyticsEvent.objects.filter(
+                event_type__in=LIFECYCLE_TYPES + SESSION_TYPES + (AnalyticsEvent.EVENT_COMPLETION,)
+            ),
+            cutoff,
+        )
     ).values_list(
         "event_type", "user_id", "visitor_id", "story_id", "video_id", "duration_seconds", "value", "metadata", "created_at"
     )
@@ -135,6 +142,14 @@ def _scan_events(days, caps):
     watch = {}  # (identity, video_id) -> capped seconds
     active_days = {}  # identity -> {date}
     session_seconds = {}  # identity -> capped seconds across every session
+    last_format = {}  # (identity, story_id) -> (created_at, "read" | "listen")
+    guest_completions = []  # (identity, story_id, metadata)
+
+    def note_format(key, created_at, group_name):
+        prev = last_format.get(key)
+        if prev is None or created_at >= prev[0]:
+            last_format[key] = (created_at, group_name)
+
     for event_type, user_id, visitor_id, story_id, video_id, duration, value, metadata, created_at in rows:
         identity = _content_identity(user_id, visitor_id)
         metadata = metadata or {}
@@ -149,27 +164,38 @@ def _scan_events(days, caps):
                 if video_id:
                     watch[(identity, video_id)] = watch.get((identity, video_id), 0) + seconds
             elif story_id and not quick:
+                key = (identity, story_id)
                 pair = pairs.setdefault(
-                    (identity, story_id), {"signed_in": bool(user_id), "read": _blank_group(), "listen": _blank_group()}
+                    key, {"signed_in": bool(user_id), "read": _blank_group(), "listen": _blank_group()}
                 )
                 group = "listen" if event_type == AnalyticsEvent.EVENT_LISTENING_SESSION else "read"
                 pair[group]["seconds"] += seconds
+                note_format(key, created_at, group)
             continue
 
         if not story_id:
             continue
+        if event_type == AnalyticsEvent.EVENT_COMPLETION:
+            if metadata.get("content_type") == "story":
+                guest_completions.append((identity, story_id, bool(user_id), metadata))
+            continue
+
+        key = (identity, story_id)
         pair = pairs.setdefault(
-            (identity, story_id), {"signed_in": bool(user_id), "read": _blank_group(), "listen": _blank_group()}
+            key, {"signed_in": bool(user_id), "read": _blank_group(), "listen": _blank_group()}
         )
         if event_type == AnalyticsEvent.EVENT_STORY_COMPLETED:
             source = metadata.get("source")
             if source == "video":
                 continue  # watched, not read or listened; tracked from VideoWatchProgress
-            group = pair["listen" if source == "audio" else "read"]
+            group_name = "listen" if source == "audio" else "read"
+            group = pair[group_name]
             group["completed"] = True
             group["depth"] = 1.0
             continue
-        group = pair[_group_of_format(metadata.get("format"))]
+        group_name = _group_of_format(metadata.get("format"))
+        group = pair[group_name]
+        note_format(key, created_at, group_name)
         active_days.setdefault(identity, set()).add(day)
         if event_type in (AnalyticsEvent.EVENT_STORY_STARTED, AnalyticsEvent.EVENT_STORY_RESUMED):
             group["opened"] = True
@@ -179,6 +205,27 @@ def _scan_events(days, caps):
             milestone = metadata.get("milestone", value)
             if isinstance(milestone, (int, float)):
                 group["depth"] = max(group["depth"], float(milestone))
+
+    # Fold client-emitted story completions (guests and local file saves) into
+    # the same per-(identity, story) record. Skip if the pair is already marked
+    # completed (e.g. a signed-in reader who also produced story_completed) so
+    # each (identity, story) counts at most once.
+    for identity, story_id, is_signed_in, metadata in guest_completions:
+        key = (identity, story_id)
+        pair = pairs.setdefault(
+            key, {"signed_in": is_signed_in, "read": _blank_group(), "listen": _blank_group()}
+        )
+        if pair["read"]["completed"] or pair["listen"]["completed"]:
+            continue
+        fmt = metadata.get("format")
+        if fmt:
+            group_name = _group_of_format(fmt)
+        elif key in last_format:
+            group_name = last_format[key][1]
+        else:
+            group_name = "read"
+        pair[group_name]["completed"] = True
+        pair[group_name]["depth"] = 1.0
     return {
         "cutoff": cutoff,
         "pairs": pairs,
@@ -262,7 +309,7 @@ def _build_funnels(scan, viewers):
                 ("viewers", "Viewed the story", viewer_members, "everyone"),
                 ("started", "Started reading", read_open, "everyone"),
                 ("half", "Reached 50%", read_half, "everyone"),
-                ("completed", "Completed", read_done, "signed_in"),
+                ("completed", "Completed", read_done, "everyone"),
             ]
         )
     }
@@ -276,7 +323,7 @@ def _build_funnels(scan, viewers):
             ("opened", "Opened the audiobook", listen_open, "everyone"),
             ("listened", f"Listened {LISTEN_MIN_SECONDS}s+", listen_30, "everyone"),
             ("half", "Reached 50%", listen_half, "everyone"),
-            ("completed", "Completed", listen_done, "signed_in"),
+            ("completed", "Completed", listen_done, "everyone"),
         ]
     )
 
@@ -304,7 +351,7 @@ def _build_funnels(scan, viewers):
 
 def _build_depth_curve(scan, lengths):
     """Share of fresh starters still reading at each point, per story length."""
-    stats = {bucket: {"starters": 0, "reached": {25: 0, 50: 0, 75: 0}, "signed_in": 0, "completed": 0} for bucket in LENGTH_BUCKETS}
+    stats = {bucket: {"starters": 0, "reached": {25: 0, 50: 0, 75: 0}, "completed": 0} for bucket in LENGTH_BUCKETS}
     for (identity, story_id), pair in scan["pairs"].items():
         if not (pair["read"]["fresh"] or pair["listen"]["fresh"]):
             continue
@@ -317,10 +364,8 @@ def _build_depth_curve(scan, lengths):
         for point in (25, 50, 75):
             if depth >= point / 100:
                 entry["reached"][point] += 1
-        if pair["signed_in"]:
-            entry["signed_in"] += 1
-            if pair["read"]["completed"] or pair["listen"]["completed"]:
-                entry["completed"] += 1
+        if pair["read"]["completed"] or pair["listen"]["completed"]:
+            entry["completed"] += 1
     curve = {}
     for bucket, entry in stats.items():
         starters = entry["starters"]
@@ -335,14 +380,13 @@ def _build_depth_curve(scan, lengths):
                     "population": "everyone",
                 }
             )
-        # Finishing is only ever recorded for signed-in people.
         points.append(
             {
                 "pct": 100,
-                "rate": _rate(entry["completed"], entry["signed_in"]),
+                "rate": _rate(entry["completed"], starters),
                 "reached": entry["completed"],
-                "of": entry["signed_in"],
-                "population": "signed_in",
+                "of": starters,
+                "population": "everyone",
             }
         )
         curve[bucket] = {"starters": starters, "points": points}
@@ -364,14 +408,14 @@ def _build_drop_off(scan, cutoff):
         if depth >= 0.75 or done:
             entry["finished"] += 1
         stage = 3 if depth >= 0.75 else 2 if depth >= 0.5 else 1 if depth >= 0.25 else 0
-        if not done:
+        if done:
+            entry["completed"] += 1
+            entry["completers"].add(identity)
+        else:
             entry["stages"][stage] += 1
         if pair["signed_in"]:
             entry["signed_in"] += 1
             entry["readers"].add(identity)
-            if done:
-                entry["completed"] += 1
-                entry["completers"].add(identity)
 
     candidates = {sid: e for sid, e in per_story.items() if e["starters"] >= DROP_OFF_MIN_STARTERS}
     if not candidates:
@@ -416,8 +460,8 @@ def _build_drop_off(scan, cutoff):
                 "starters": entry["starters"],
                 # Reached the last quarter or finished: observable for everyone.
                 "finish_rate": _rate(entry["finished"], entry["starters"]),
-                # Actually completed: signed-in readers only.
-                "completion_rate": _rate(entry["completed"], entry["signed_in"]),
+                # Actually completed: observable for everyone.
+                "completion_rate": _rate(entry["completed"], entry["starters"]),
                 "signed_in_starters": entry["signed_in"],
                 "stop_at": STOP_STAGES[stop_index] if stopped else None,
                 "stop_share": _rate(stops[stop_index], entry["starters"]) if stopped else None,
@@ -540,9 +584,8 @@ def build_engagement_data(days):
     pairs = scan["pairs"]
     viewers = _viewer_pairs(pairs, cutoff)
 
-    starters = sum(1 for p in pairs.values() if _opened(p["read"]) or _opened(p["listen"]))
-    signed_starters = [p for p in pairs.values() if p["signed_in"] and (_opened(p["read"]) or _opened(p["listen"]))]
-    completed = sum(1 for p in signed_starters if p["read"]["completed"] or p["listen"]["completed"])
+    starters = [p for p in pairs.values() if _opened(p["read"]) or _opened(p["listen"])]
+    completed = sum(1 for p in starters if p["read"]["completed"] or p["listen"]["completed"])
     listeners = [p["listen"] for p in pairs.values() if _opened(p["listen"])]
     people = len(scan["session_seconds"])
     returned, active = _returning_share(scan, days)
@@ -556,8 +599,8 @@ def build_engagement_data(days):
         "time_interval": get_time_interval(days),
         # raw value + the number of people it is a rate over
         "kpis": {
-            "start_rate": {"value": _rate(starters, viewers), "sample_size": viewers},
-            "completion_rate": {"value": _rate(completed, len(signed_starters)), "sample_size": len(signed_starters)},
+            "start_rate": {"value": _rate(len(starters), viewers), "sample_size": viewers},
+            "completion_rate": {"value": _rate(completed, len(starters)), "sample_size": len(starters)},
             "minutes_per_reader": {
                 "value": round(sum(scan["session_seconds"].values()) / 60 / people, 1) if people else None,
                 "sample_size": people,
@@ -585,7 +628,7 @@ def build_engagement_data(days):
 
 KPI_SAMPLE_LABELS = {
     "start_rate": "viewers",
-    "completion_rate": "signed-in starters",
+    "completion_rate": "starters",
     "minutes_per_reader": "readers",
     "returning_rate": "readers",
     "audio_listen_through": "listeners",
