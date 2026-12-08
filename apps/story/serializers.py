@@ -1384,6 +1384,7 @@ class StoryDetailSerializer(serializers.ModelSerializer):
     translations = serializers.SerializerMethodField()
     reading_time_minutes = serializers.SerializerMethodField()
     listening_time_minutes = serializers.SerializerMethodField()
+    audio_total_seconds = serializers.SerializerMethodField()
     watch_time_minutes = serializers.SerializerMethodField()
     published_date_label = serializers.SerializerMethodField()
     pdf_size_bytes = serializers.SerializerMethodField()
@@ -1419,6 +1420,14 @@ class StoryDetailSerializer(serializers.ModelSerializer):
 
     def get_listening_time_minutes(self, obj):
         return reading_time.story_listening_minutes(obj.audios.all())
+
+    def get_audio_total_seconds(self, obj):
+        durations = [
+            float(audio.duration_seconds)
+            for audio in obj.audios.all()
+            if audio.duration_seconds is not None and audio.duration_seconds > 0
+        ]
+        return sum(durations) if durations else None
 
     def get_watch_time_minutes(self, obj):
         return reading_time.story_watch_minutes(obj.videos.all())
@@ -1561,6 +1570,7 @@ class StoryDetailSerializer(serializers.ModelSerializer):
             "has_video",
             "reading_time_minutes",
             "listening_time_minutes",
+            "audio_total_seconds",
             "watch_time_minutes",
             "similar_stories",
             "site_theme",

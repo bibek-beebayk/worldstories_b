@@ -9153,3 +9153,61 @@ class QuickReadsApiTests(APITestCase):
         none_resp = self.client.get("/api/stories/quick-read-hero/")
         self.assertEqual(none_resp.status_code, 200)
         self.assertEqual(none_resp.data, {"mode": "none"})
+
+
+class StoryDetailAudioDurationApiTests(APITestCase):
+    def test_story_detail_includes_per_audio_duration_and_audio_total_seconds(self):
+        story = Story.objects.create(
+            title="Timed Audiobook",
+            slug="timed-audiobook",
+            is_published=True,
+        )
+        Audio.objects.create(
+            story=story,
+            title="Track 1",
+            slug="track-1",
+            order=1,
+            duration_seconds=125.5,
+        )
+        Audio.objects.create(
+            story=story,
+            title="Track 2",
+            slug="track-2",
+            order=2,
+            duration_seconds=240.0,
+        )
+        Audio.objects.create(
+            story=story,
+            title="Track 3",
+            slug="track-3",
+            order=3,
+            duration_seconds=None,
+        )
+
+        response = self.client.get(f"/api/stories/{story.slug}/")
+        self.assertEqual(response.status_code, 200)
+        audios = response.data["audios"]
+        self.assertEqual(len(audios), 3)
+        self.assertAlmostEqual(audios[0]["duration_seconds"], 125.5)
+        self.assertAlmostEqual(audios[1]["duration_seconds"], 240.0)
+        self.assertIsNone(audios[2]["duration_seconds"])
+        self.assertAlmostEqual(response.data["audio_total_seconds"], 365.5)
+
+    def test_story_detail_audio_total_seconds_is_null_when_no_durations_exist(self):
+        story = Story.objects.create(
+            title="Untimed Audiobook",
+            slug="untimed-audiobook",
+            is_published=True,
+        )
+        Audio.objects.create(
+            story=story,
+            title="Track 1",
+            slug="track-1",
+            order=1,
+            duration_seconds=None,
+        )
+
+        response = self.client.get(f"/api/stories/{story.slug}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data["audios"][0]["duration_seconds"])
+        self.assertIsNone(response.data["audio_total_seconds"])
