@@ -299,6 +299,10 @@ class AnalyticsEvent(models.Model):
     EVENT_STORY_RESUMED = "story_resumed"
     EVENT_STORY_PROGRESSED = "story_progressed"
     EVENT_STORY_COMPLETED = "story_completed"
+    # Video playback milestones (25 / 50 / 75 / 100%) keyed on `video_id`,
+    # emitted for anonymous and signed-in viewers alike so watch funnels and
+    # watch-through cover standalone and story-linked videos for everyone.
+    EVENT_VIDEO_PROGRESSED = "video_progressed"
     EVENT_NEXT_STORY_CLICKED = "next_story_clicked"
     # Story Passport (§5). country_unlocked is raised by the server beside the
     # completion that caused it, so it is exactly-once per reader per country.
@@ -346,6 +350,7 @@ class AnalyticsEvent(models.Model):
         (EVENT_STORY_RESUMED, "Story resumed"),
         (EVENT_STORY_PROGRESSED, "Story progressed"),
         (EVENT_STORY_COMPLETED, "Story completed"),
+        (EVENT_VIDEO_PROGRESSED, "Video progressed"),
         (EVENT_NEXT_STORY_CLICKED, "Next story clicked"),
         (EVENT_COUNTRY_UNLOCKED, "Country unlocked"),
         (EVENT_PASSPORT_VIEWED, "Passport viewed"),

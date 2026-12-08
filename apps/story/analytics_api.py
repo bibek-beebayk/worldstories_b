@@ -1134,6 +1134,7 @@ RETENTION_EVENT_TYPES = (
     AnalyticsEvent.EVENT_STORY_RESUMED,
     AnalyticsEvent.EVENT_STORY_PROGRESSED,
     AnalyticsEvent.EVENT_STORY_COMPLETED,
+    AnalyticsEvent.EVENT_VIDEO_PROGRESSED,
     AnalyticsEvent.EVENT_COMPLETION,
 )
 

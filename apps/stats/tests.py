@@ -87,6 +87,54 @@ class AnalyticsEventApiTests(APITestCase):
         self.assertIsNone(event.user)
         self.assertEqual(event.story, self.story)
 
+    def test_every_frontend_event_type_is_accepted_by_ingest(self):
+        """Mirrors every member of `AnalyticsEventType` in worldstories_f/src/lib/analytics.ts
+        so a new frontend event type can never silently 400 at ingest."""
+        frontend_event_types = (
+            "visit",
+            "ad_impression",
+            "reading_session",
+            "listening_session",
+            "watching_session",
+            "completion",
+            "download",
+            "read_along_cue_seek",
+            "read_along_follow_toggle",
+            "quick_read_opened",
+            "quick_read_completed",
+            "quick_read_full_story_clicked",
+            "story_started",
+            "story_resumed",
+            "story_progressed",
+            "video_progressed",
+            "next_story_clicked",
+            "passport_viewed",
+            "daily_story_viewed",
+            "daily_story_started",
+            "daily_story_completed",
+            "surprise_me_clicked",
+            "mood_selected",
+            "home_section_click",
+        )
+        url = reverse("analytics-events")
+        for event_type in frontend_event_types:
+            response = self.client.post(
+                url,
+                {
+                    "event_id": str(uuid4()),
+                    "event_type": event_type,
+                    "visitor_id": "union-check-visitor",
+                    "session_id": "union-check-session",
+                    "metadata": {},
+                },
+                format="json",
+            )
+            self.assertEqual(
+                response.status_code,
+                201,
+                f"Ingest rejected frontend event type {event_type!r}: {response.data}",
+            )
+
     def test_referral_source_metadata_round_trips_untouched(self):
         event_id = str(uuid4())
 
@@ -3609,7 +3657,7 @@ class AdminEngagementTabTests(APITestCase):
         listen = {step["key"]: step for step in funnels["listen"]}
         self.assertEqual([listen[key]["count"] for key in ("opened", "listened", "half", "completed")], [6, 4, 2, 0])
 
-    def test_watch_funnel_is_flagged_partial_after_the_signed_in_only_steps(self):
+    def test_watch_funnel_uses_video_progressed_for_everyone(self):
         story = self._story("Watched")
         video = Video.objects.create(
             story=story, title="Narration", slug="narration", order=1,
@@ -3621,19 +3669,43 @@ class AdminEngagementTabTests(APITestCase):
                 AnalyticsEvent.EVENT_WATCHING_SESSION, story=story, video=video, duration_seconds=120,
                 visitor_id=f"w{index}", metadata={"format": "video"},
             )
+        self._event(
+            AnalyticsEvent.EVENT_VIDEO_PROGRESSED, story=story, video=video, value=0.5,
+            visitor_id="w0", metadata={"format": "video", "milestone": 0.5},
+        )
+        self._event(
+            AnalyticsEvent.EVENT_VIDEO_PROGRESSED, story=story, video=video, value=1.0,
+            visitor_id="w0", metadata={"format": "video", "milestone": 1.0},
+        )
+        self._event(
+            AnalyticsEvent.EVENT_VIDEO_PROGRESSED, story=story, video=video, value=0.5,
+            visitor_id="w1", metadata={"format": "video", "milestone": 0.5},
+        )
         for user in users:
             self._event(
                 AnalyticsEvent.EVENT_WATCHING_SESSION, story=story, video=video, duration_seconds=120,
                 user=user, visitor_id=f"u{user.pk}", metadata={"format": "video"},
             )
-        VideoWatchProgress.objects.create(user=users[0], story=story, video=video, progress=0.6)
-        VideoWatchProgress.objects.create(user=users[1], story=story, video=video, progress=1.0)
+        self._event(
+            AnalyticsEvent.EVENT_VIDEO_PROGRESSED, story=story, video=video, value=0.5,
+            user=users[0], visitor_id=f"u{users[0].pk}", metadata={"format": "video", "milestone": 0.5},
+        )
+        self._event(
+            AnalyticsEvent.EVENT_VIDEO_PROGRESSED, story=story, video=video, value=1.0,
+            user=users[1], visitor_id=f"u{users[1].pk}", metadata={"format": "video", "milestone": 1.0},
+        )
 
-        steps = {step["key"]: step for step in self._get(days=7)["funnels"]["watch"]}
-        self.assertEqual([steps[key]["count"] for key in ("opened", "watched", "half", "completed")], [8, 8, 2, 1])
-        self.assertFalse(steps["watched"]["partial"])
-        self.assertTrue(steps["half"]["partial"])
-        self.assertEqual((steps["half"]["base"], steps["half"]["rate"]), (3, round(2 / 3, 4)))
+        data = self._get(days=7)
+        steps = {step["key"]: step for step in data["funnels"]["watch"]}
+        self.assertEqual([steps[key]["count"] for key in ("opened", "watched", "half", "completed")], [8, 8, 4, 2])
+        self.assertFalse(steps["half"]["partial"])
+        self.assertFalse(steps["completed"]["partial"])
+        self.assertEqual(steps["half"]["population"], "everyone")
+        self.assertEqual(steps["completed"]["population"], "everyone")
+        self.assertEqual((steps["half"]["base"], steps["half"]["rate"]), (8, 0.5))
+        self.assertEqual((steps["completed"]["base"], steps["completed"]["rate"]), (4, 0.5))
+        self.assertEqual(data["kpis"]["video_watch_through"]["sample_label"], "watchers")
+        self.assertEqual(data["kpis"]["video_watch_through"]["sample_size"], 8)
 
     # --- depth curve --------------------------------------------------------------
 

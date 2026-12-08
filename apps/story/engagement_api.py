@@ -14,8 +14,8 @@ What is and isn't observable, because it shapes every number here:
   apps/stats/completion.py) and completion events with content_type="story"
   (emitted by the browser for guests and local saves) are combined and deduped
   per (person, story), so completion is observable for everyone.
-- The read-along and video pages emit sessions but no start/progress events.
-  Video 50% / completion therefore comes from VideoWatchProgress (signed-in).
+- Video pages emit watching_session and video_progressed (25 / 50 / 75 / 100%)
+  for everyone, so the watch funnel and watch-through cover all viewers.
 """
 from datetime import timedelta
 
@@ -130,7 +130,9 @@ def _scan_events(days, caps):
     rows = audience_events(
         filter_since(
             AnalyticsEvent.objects.filter(
-                event_type__in=LIFECYCLE_TYPES + SESSION_TYPES + (AnalyticsEvent.EVENT_COMPLETION,)
+                event_type__in=LIFECYCLE_TYPES
+                + SESSION_TYPES
+                + (AnalyticsEvent.EVENT_COMPLETION, AnalyticsEvent.EVENT_VIDEO_PROGRESSED)
             ),
             cutoff,
         )
@@ -140,6 +142,7 @@ def _scan_events(days, caps):
 
     pairs = {}  # (identity, story_id) -> {"signed_in", "read", "listen"}
     watch = {}  # (identity, video_id) -> capped seconds
+    watch_depth = {}  # (identity, video_id) -> furthest milestone (0..1)
     active_days = {}  # identity -> {date}
     session_seconds = {}  # identity -> capped seconds across every session
     last_format = {}  # (identity, story_id) -> (created_at, "read" | "listen")
@@ -171,6 +174,16 @@ def _scan_events(days, caps):
                 group = "listen" if event_type == AnalyticsEvent.EVENT_LISTENING_SESSION else "read"
                 pair[group]["seconds"] += seconds
                 note_format(key, created_at, group)
+            continue
+
+        if event_type == AnalyticsEvent.EVENT_VIDEO_PROGRESSED:
+            if video_id:
+                active_days.setdefault(identity, set()).add(day)
+                watch.setdefault((identity, video_id), 0.0)
+                milestone = metadata.get("milestone", value)
+                if isinstance(milestone, (int, float)):
+                    key = (identity, video_id)
+                    watch_depth[key] = max(watch_depth.get(key, 0.0), float(milestone))
             continue
 
         if not story_id:
@@ -230,6 +243,7 @@ def _scan_events(days, caps):
         "cutoff": cutoff,
         "pairs": pairs,
         "watch": watch,
+        "watch_depth": watch_depth,
         "active_days": active_days,
         "session_seconds": session_seconds,
     }
@@ -327,23 +341,19 @@ def _build_funnels(scan, viewers):
         ]
     )
 
-    # Video pages emit sessions but no start/progress events, so 50% and
-    # completion can only come from the signed-in progress table.
+    # Video pages emit watching_session and video_progressed (25/50/75/100%)
+    # for everyone, so 50% and completion cover anonymous and signed-in viewers.
     watch_open = {key: key[0].startswith("u:") for key in scan["watch"]}
     watch_30 = {key: f for key, f in watch_open.items() if scan["watch"][key] >= LISTEN_MIN_SECONDS}
-    progress = {}
-    for user_id, video_id, value in audience_only(
-        filter_since(VideoWatchProgress.objects.all(), scan["cutoff"], "updated_at")
-    ).values_list("user_id", "video_id", "progress"):
-        progress[(f"u:{user_id}", video_id)] = value
-    watch_half = {key: True for key in watch_30 if progress.get(key, 0) >= 0.5}
-    watch_done = {key: True for key in watch_half if progress[key] >= COMPLETION_THRESHOLD}
+    watch_depth = scan["watch_depth"]
+    watch_half = {key: f for key, f in watch_30.items() if watch_depth.get(key, 0.0) >= 0.5}
+    watch_done = {key: f for key, f in watch_half.items() if watch_depth.get(key, 0.0) >= COMPLETION_THRESHOLD}
     funnels["watch"] = _funnel_steps(
         [
             ("opened", "Started the video", watch_open, "everyone"),
             ("watched", f"Watched {LISTEN_MIN_SECONDS}s+", watch_30, "everyone"),
-            ("half", "Reached 50%", watch_half, "signed_in"),
-            ("completed", "Completed", watch_done, "signed_in"),
+            ("half", "Reached 50%", watch_half, "everyone"),
+            ("completed", "Completed", watch_done, "everyone"),
         ]
     )
     return funnels
@@ -589,9 +599,8 @@ def build_engagement_data(days):
     listeners = [p["listen"] for p in pairs.values() if _opened(p["listen"])]
     people = len(scan["session_seconds"])
     returned, active = _returning_share(scan, days)
-    watch_rows = audience_only(filter_since(VideoWatchProgress.objects.all(), cutoff, "updated_at")).aggregate(
-        avg=Avg("progress"), n=Count("id")
-    )
+    watchers = list(scan["watch"].keys())
+    watch_depth = scan["watch_depth"]
 
     all_events = audience_events(filter_since(AnalyticsEvent.objects.all(), cutoff))
     return {
@@ -613,8 +622,10 @@ def build_engagement_data(days):
                 "sample_size": len(listeners),
             },
             "video_watch_through": {
-                "value": round(watch_rows["avg"], 3) if watch_rows["avg"] is not None else None,
-                "sample_size": watch_rows["n"] or 0,
+                "value": round(sum(watch_depth.get(key, 0.0) for key in watchers) / len(watchers), 3)
+                if watchers
+                else None,
+                "sample_size": len(watchers),
             },
         },
         "funnels": _build_funnels(scan, viewers),
@@ -632,7 +643,7 @@ KPI_SAMPLE_LABELS = {
     "minutes_per_reader": "readers",
     "returning_rate": "readers",
     "audio_listen_through": "listeners",
-    "video_watch_through": "signed-in watchers",
+    "video_watch_through": "watchers",
 }
 
 
