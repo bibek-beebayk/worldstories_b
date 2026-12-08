@@ -30,6 +30,7 @@ from apps.stats.models import (
     ChapterReadingProgress,
     ReadingProgress,
 )
+from apps.stats.request_meta import get_analytics_v2_from, in_app_source_from_ua_family
 from apps.users.models import UserLoginLocation
 
 from .api import IsSuperUser
@@ -262,16 +263,53 @@ def normalize_referral_source(raw):
     return str(raw or "").strip().lower() or "direct"
 
 
+def methodology_changed_note(days):
+    """Return a methodology_changed note dict when ANALYTICS_V2_FROM is set and
+    the selected window (or its previous-period comparison) includes pre-v2 data."""
+    v2_from = get_analytics_v2_from()
+    if v2_from is None:
+        return None
+    cutoff = get_cutoff(days)
+    if cutoff is None:
+        spans_current = True
+        spans_previous = False
+    else:
+        spans_current = cutoff < v2_from
+        prev_cutoff = cutoff - timedelta(days=days)
+        spans_previous = prev_cutoff < v2_from
+    if not spans_current and not spans_previous:
+        return None
+    return {
+        "from": v2_from.isoformat(),
+        "spans_current_window": spans_current,
+        "spans_previous_window": spans_previous,
+        "note": (
+            f"Analytics methodology changed on {v2_from.date().isoformat()} "
+            "(gated story starts, idle-aware session time, and anonymous video milestones). "
+            "Data before and after this date are not directly comparable."
+        ),
+    }
+
+
 def first_touch_sources(rows):
     """{identity: source} — the first way each visitor arrived within the rows.
 
-    `rows` is (identity, created_at, raw referral_source). "internal" is in-app
-    navigation, not a way the visitor arrived, so it can never be the first
-    touch; a visitor whose only rows are internal has no source at all (their
-    landing happened outside the window) and is left out."""
+    `rows` is (identity, created_at, raw referral_source[, ua_family]).
+    "internal" is in-app navigation, not a way the visitor arrived, so it can
+    never be the first touch; a visitor whose only rows are internal has no
+    source at all (their landing happened outside the window) and is left out.
+    When the client source is "direct" and the row came from a known in-app
+    browser (facebook_app / instagram_app / tiktok_app), attribute to that app.
+    """
     sources = {}
-    for identity, _created_at, raw in sorted(rows, key=lambda row: row[1]):
+    for row in sorted(rows, key=lambda r: r[1]):
+        identity, _created_at, raw = row[0], row[1], row[2]
+        ua = row[3] if len(row) > 3 else ""
         source = normalize_referral_source(raw)
+        if source == "direct":
+            in_app = in_app_source_from_ua_family(ua)
+            if in_app:
+                source = in_app
         if source != "internal":
             sources.setdefault(identity, source)
     return sources
@@ -285,9 +323,9 @@ def build_referral_sources(events):
     sent a few heavy readers outranked one that sent many one-page visitors.
     `count` is unique visitors."""
     sources = first_touch_sources(
-        (_content_identity(user_id, visitor_id), created_at, raw)
-        for user_id, visitor_id, created_at, raw in events.values_list(
-            "user_id", "visitor_id", "created_at", "metadata__referral_source"
+        (_content_identity(user_id, visitor_id), created_at, raw, ua)
+        for user_id, visitor_id, created_at, raw, ua in events.values_list(
+            "user_id", "visitor_id", "created_at", "metadata__referral_source", "ua_family"
         )
     )
     counts = Counter(sources.values())
@@ -1545,6 +1583,7 @@ SECTION_TABLE_KEYS = {
     "audience": {
         "visitors_over_time",
         "acquisition",
+        "utm_campaigns",
         "landing_pages",
         "devices",
         "countries",

@@ -662,7 +662,7 @@ class AdminAudienceAnalyticsApiTests(APITestCase):
             set(data),
             {
                 "range_days", "time_interval", "min_sample", "traffic_quality", "kpis", "visitors_over_time",
-                "acquisition", "landing_pages", "slug_warnings", "behaviour",
+                "acquisition", "utm_campaigns", "landing_pages", "slug_warnings", "behaviour", "methodology_changed",
             },
         )
         # The old payload's ads, downloads, top lists and raw top pages are gone.
@@ -5192,3 +5192,98 @@ class Phase6BotAndOperatorTests(APITestCase):
         self.assertIn("100%", output)
         self.assertIn("chrome_desktop", output)
         self.assertIn("US", output)
+
+
+class Phase7AttributionAndCutoverTests(APITestCase):
+    """TikTok UA detection, in-app browser attribution fallback, utm_campaign
+    breakdown, and ANALYTICS_V2_FROM methodology_changed reporting."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_user(
+            email="p7-admin@example.com",
+            username="p7admin",
+            password="test-password",
+            is_superuser=True,
+            is_staff=True,
+            is_active=True,
+        )
+        self.client.force_authenticate(self.admin)
+
+    def test_tiktok_in_app_ua_detected_before_chrome(self):
+        from apps.stats.request_meta import ua_family
+
+        self.assertEqual(
+            ua_family("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/116.0.0.0 Mobile BytedanceWebview/d8a21c6"),
+            "tiktok_app_mobile",
+        )
+        self.assertEqual(
+            ua_family("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) musical_ly_31.0.0 Safari/605.1.15"),
+            "tiktok_app_mobile",
+        )
+        self.assertEqual(
+            ua_family("Mozilla/5.0 (Linux; Android 14) Chrome/120.0.0.0 Mobile TikTok 33.1.0"),
+            "tiktok_app_mobile",
+        )
+
+    def test_in_app_direct_visit_attributed_to_app_and_utm_campaign_exported(self):
+        from apps.story.audience_api import build_audience_export_data
+
+        # Instagram in-app browser with no referrer (client sends direct) -> attributed to instagram.
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            visitor_id="ig-direct",
+            ua_family="instagram_app_mobile",
+            metadata={"path": "/", "referral_source": "direct"},
+        )
+        # TikTok in-app browser with no referrer -> attributed to tiktok.
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            visitor_id="tt-direct",
+            ua_family="tiktok_app_mobile",
+            metadata={"path": "/", "referral_source": "direct"},
+        )
+        # Explicit utm_source + utm_campaign wins over ua_family and populates utm_campaigns.
+        AnalyticsEvent.objects.create(
+            event_type=AnalyticsEvent.EVENT_VISIT,
+            visitor_id="camp-1",
+            ua_family="facebook_app_mobile",
+            metadata={"path": "/", "referral_source": "twitter", "utm_source": "twitter", "utm_campaign": "winter_reads"},
+        )
+
+        res = self.client.get(reverse("admin-analytics-audience"), {"days": 7})
+        self.assertEqual(res.status_code, 200)
+        acq = {row["source"]: row["unique_visitors"] for row in res.data["acquisition"]}
+        self.assertEqual(acq.get("instagram"), 1)
+        self.assertEqual(acq.get("tiktok"), 1)
+        self.assertEqual(acq.get("twitter"), 1)
+        self.assertNotIn("direct", acq)
+
+        exported = build_audience_export_data(7)
+        self.assertEqual(
+            [(r["utm_campaign"], r["unique_visitors"]) for r in exported["utm_campaigns"]],
+            [("winter_reads", 1)],
+        )
+
+    def test_methodology_changed_note_appears_when_window_spans_analytics_v2_from(self):
+        from django.test import override_settings
+        from apps.story.engagement_api import build_engagement_export_data
+
+        # Cut-over 3 days ago: 7-day window spans cut-over -> note present.
+        cutover_recent = (timezone.now() - timedelta(days=3)).isoformat()
+        with override_settings(ANALYTICS_V2_FROM=cutover_recent):
+            cache.clear()
+            res = self.client.get(reverse("admin-analytics-engagement"), {"days": 7})
+            self.assertEqual(res.status_code, 200)
+            self.assertIsNotNone(res.data["methodology_changed"])
+            self.assertTrue(res.data["methodology_changed"]["spans_current_window"])
+            export_data = build_engagement_export_data(7)
+            self.assertIn("methodology_changed", export_data)
+
+        # Cut-over 20 days ago: 7-day window AND its 7-day previous period are both after cut-over -> None.
+        cutover_old = (timezone.now() - timedelta(days=20)).isoformat()
+        with override_settings(ANALYTICS_V2_FROM=cutover_old):
+            cache.clear()
+            res = self.client.get(reverse("admin-analytics-engagement"), {"days": 7})
+            self.assertEqual(res.status_code, 200)
+            self.assertIsNone(res.data["methodology_changed"])

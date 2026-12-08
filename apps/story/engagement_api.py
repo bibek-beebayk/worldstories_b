@@ -45,6 +45,7 @@ from .analytics_api import (
     get_cutoff,
     get_range_days,
     get_time_interval,
+    methodology_changed_note,
     time_trunc,
 )
 from .api import IsSuperUser
@@ -719,6 +720,7 @@ def build_engagement_response(days):
         "retention": retention,
         "feedback": feedback,
         "other_signals": data["other_signals"],
+        "methodology_changed": methodology_changed_note(days),
     }
 
 
@@ -740,6 +742,7 @@ def build_engagement_export_data(days):
         ],
         "retention": [{"window": key, **bucket} for key, bucket in data["retention"].items()],
         **{f"kpi_{key}": {k: v for k, v in kpi.items() if k != "sample_label"} for key, kpi in data["kpis"].items()},
+        **({"methodology_changed": data["methodology_changed"]} if data.get("methodology_changed") else {}),
     }
 
 

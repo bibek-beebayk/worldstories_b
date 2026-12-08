@@ -25,12 +25,28 @@ _MOBILE_RE = re.compile(r"Mobi|Android|iPhone|iPad|iPod", re.I)
 _UA_FAMILIES = (
     ("facebook_app", re.compile(r"FBAN|FBAV|FB_IAB|FBIOS", re.I)),
     ("instagram_app", re.compile(r"Instagram", re.I)),
+    ("tiktok_app", re.compile(r"BytedanceWebview|musical_ly|TikTok", re.I)),
     ("edge", re.compile(r"Edg(?:e|A|iOS)?/", re.I)),
     ("samsung", re.compile(r"SamsungBrowser", re.I)),
     ("firefox", re.compile(r"Firefox|FxiOS", re.I)),
     ("chrome", re.compile(r"Chrome|CriOS|Chromium", re.I)),
     ("safari", re.compile(r"Safari", re.I)),
 )
+
+_IN_APP_UA_SOURCES = (
+    ("facebook_app", "facebook"),
+    ("instagram_app", "instagram"),
+    ("tiktok_app", "tiktok"),
+)
+
+
+def in_app_source_from_ua_family(family):
+    """Map an in-app browser ua_family (e.g. instagram_app_mobile) to its social source."""
+    value = (family or "").strip().lower()
+    for prefix, source in _IN_APP_UA_SOURCES:
+        if value == prefix or value.startswith(f"{prefix}_"):
+            return source
+    return None
 
 
 def country_code_from_request(request):

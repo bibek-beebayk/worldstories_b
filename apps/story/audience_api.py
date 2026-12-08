@@ -37,6 +37,7 @@ from .analytics_api import (
     get_cutoff,
     get_range_days,
     get_time_interval,
+    methodology_changed_note,
     python_time_bucket,
 )
 from .api import IsSuperUser
@@ -163,6 +164,7 @@ def _blank_person():
     return {
         "visits": 0,
         "sources": [],
+        "campaigns": [],
         "buckets": set(),
         "ua": "",
         "country": "",
@@ -205,7 +207,10 @@ def _scan(days, caps):
         if event_type == AnalyticsEvent.EVENT_VISIT:
             person["visits"] += 1
             person["buckets"].add(python_time_bucket(created_at, days))
-            person["sources"].append((created_at, metadata.get("referral_source")))
+            person["sources"].append((created_at, metadata.get("referral_source"), ua))
+            utm_campaign = str(metadata.get("utm_campaign") or "").strip().lower()
+            if utm_campaign:
+                person["campaigns"].append((created_at, utm_campaign))
             if ua and not person["ua"]:
                 person["ua"] = ua
             if country and not person["country"]:
@@ -331,7 +336,9 @@ def build_audience_data(days):
     engaged_minutes = [people[identity]["seconds"] / 60 for identity in engaged]
 
     sources = first_touch_sources(
-        (identity, created_at, raw) for identity, person in people.items() for created_at, raw in person["sources"]
+        (identity, created_at, raw, ua)
+        for identity, person in people.items()
+        for created_at, raw, ua in person["sources"]
     )
 
     # New vs returning visitors per bucket: returning on a bucket means seen
@@ -355,6 +362,18 @@ def build_audience_data(days):
     for identity, source in sources.items():
         person = people[identity]
         entry = acquisition.setdefault(source, {"visitors": 0, "engaged": 0, "starters": 0, "completions": 0, "returning": 0})
+        entry["visitors"] += 1
+        entry["engaged"] += identity in engaged
+        entry["starters"] += person["started"]
+        entry["completions"] += len(person["story_completions"])
+        entry["returning"] += identity in returning
+
+    campaigns = {}
+    for identity, person in people.items():
+        if not person["campaigns"]:
+            continue
+        _first_at, campaign = min(person["campaigns"], key=lambda item: item[0])
+        entry = campaigns.setdefault(campaign, {"visitors": 0, "engaged": 0, "starters": 0, "completions": 0, "returning": 0})
         entry["visitors"] += 1
         entry["engaged"] += identity in engaged
         entry["starters"] += person["started"]
@@ -410,6 +429,22 @@ def build_audience_data(days):
                 for source, entry in acquisition.items()
             ),
             key=lambda row: (-row["unique_visitors"], row["source"]),
+        ),
+        "utm_campaigns": sorted(
+            (
+                {
+                    "utm_campaign": campaign,
+                    "unique_visitors": entry["visitors"],
+                    "engaged_visitors": entry["engaged"],
+                    "engaged_rate": _rate(entry["engaged"], entry["visitors"]),
+                    "unique_starters": entry["starters"],
+                    "story_completions": entry["completions"],
+                    "returning_visitors": entry["returning"],
+                    "returning_rate": _rate(entry["returning"], entry["visitors"]),
+                }
+                for campaign, entry in campaigns.items()
+            ),
+            key=lambda row: (-row["unique_visitors"], row["utm_campaign"]),
         ),
         "landing_pages_raw": sorted(
             (
@@ -518,9 +553,11 @@ def build_audience_response(days):
             "publish_markers": data["publish_markers"],
         },
         "acquisition": acquisition,
+        "utm_campaigns": data["utm_campaigns"],
         "landing_pages": landing_pages,
         "slug_warnings": build_slug_warnings(),
         "behaviour": data["behaviour"],
+        "methodology_changed": methodology_changed_note(days),
     }
 
 
@@ -535,6 +572,7 @@ def build_audience_export_data(days):
             for index, row in enumerate(data["visitors_over_time"]["series"])
         ],
         "acquisition": data["acquisition"],
+        "utm_campaigns": data["utm_campaigns"],
         "landing_pages": [{k: v for k, v in row.items() if k != "resolved"} for row in data["landing_pages"]],
         "devices": data["behaviour"]["devices"],
         "countries": data["behaviour"]["countries"],
@@ -542,6 +580,7 @@ def build_audience_export_data(days):
         **{f"kpi_{key}": kpi for key, kpi in data["kpis"].items()},
         "traffic_quality": {k: v for k, v in data["traffic_quality"].items() if k != "last_bot_flag_run"},
         "completions": data["behaviour"]["completions"],
+        **({"methodology_changed": data["methodology_changed"]} if data.get("methodology_changed") else {}),
     }
 
 
